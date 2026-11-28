@@ -37,8 +37,15 @@
 
   var Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
   var asrRecording = false, asrTimer = null, asrStream = null,
-      asrContext = null, asrProcessor = null, asrChunks = [], asrSampleRate = 16000;
+      asrContext = null, asrProcessor = null, asrChunks = [], asrSampleRate = 16000,
+      asrSamples = 0, asrPending = false;
+  var speechRec = null, speechRunning = false;
   var ASR_MAX_SECONDS = 60;
+  // Browsers capture at whatever the device runs at (44.1k, 48k, sometimes
+  // 96k). The server only accepts a fixed set of rates, so the clip is always
+  // resampled to 16 kHz mono — which also keeps 60 s at ~1.9 MB instead of
+  // ~5.8 MB, well inside the 8 MB cap.
+  var ASR_OUT_RATE = 16000;
   var ASR_MAX_BYTES = 8 * 1024 * 1024;
 
   function setSpeechHint(key) {
@@ -53,7 +60,7 @@
   function renderSpeechMode() {
     var btn = $("speechBtn");
     if (!btn) return;
-    if (asrRecording) {
+    if (asrRecording || speechRunning) {
       btn.disabled = false;
       btn.textContent = t("asrStop");
       return;
@@ -71,10 +78,37 @@
     for (var i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
   }
 
+  // Box-filter resampler. Averaging the samples that fall into one output
+  // bin is a cheap anti-alias and is exact for integer ratios such as 48k->16k.
+  function downsample(chunks, fromRate, toRate) {
+    var total = 0, i, j;
+    for (i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var outLen = Math.max(1, Math.floor(total * toRate / fromRate));
+    var out = new Float32Array(outLen);
+    if (fromRate === toRate) {
+      var at = 0;
+      for (i = 0; i < chunks.length; i++) {
+        out.set(chunks[i].subarray(0, Math.max(0, outLen - at)), at);
+        at += chunks[i].length;
+        if (at >= outLen) break;
+      }
+      return out;
+    }
+    var step = fromRate / toRate, pos = 0;
+    for (i = 0; i < chunks.length; i++) {
+      var chunk = chunks[i];
+      for (j = 0; j < chunk.length; j++, pos++) {
+        var bin = Math.floor(pos / step);
+        if (bin < outLen) out[bin] += chunk[j];
+      }
+    }
+    for (i = 0; i < outLen; i++) out[i] = out[i] / step;
+    return out;
+  }
+
   // 16-bit mono PCM WAV: exactly what DeepSeek ASR accepts.
-  function buildWav(chunks, rate) {
-    var samples = 0, i, j;
-    for (i = 0; i < chunks.length; i++) samples += chunks[i].length;
+  function buildWav(pcm, rate) {
+    var samples = pcm.length;
     var buffer = new ArrayBuffer(44 + samples * 2);
     var view = new DataView(buffer);
     writeAscii(view, 0, "RIFF");
@@ -90,13 +124,9 @@
     view.setUint16(34, 16, true);
     writeAscii(view, 36, "data");
     view.setUint32(40, samples * 2, true);
-    var offset = 44;
-    for (i = 0; i < chunks.length; i++) {
-      var chunk = chunks[i];
-      for (j = 0; j < chunk.length; j++, offset += 2) {
-        var value = Math.max(-1, Math.min(1, chunk[j]));
-        view.setInt16(offset, value < 0 ? value * 0x8000 : value * 0x7fff, true);
-      }
+    for (var i = 0, offset = 44; i < samples; i++, offset += 2) {
+      var value = Math.max(-1, Math.min(1, pcm[i]));
+      view.setInt16(offset, value < 0 ? value * 0x8000 : value * 0x7fff, true);
     }
     return buffer;
   }
@@ -133,10 +163,14 @@
 
     var samples = 0;
     for (var i = 0; i < chunks.length; i++) samples += chunks[i].length;
-    if (samples < rate / 2) { setSpeechHint("asrNoAudio"); return; }
+    if (!rate || samples < rate / 2) { setSpeechHint("asrNoAudio"); return; }
     var limit = (DC.cfg && DC.cfg.asr_max_seconds) || ASR_MAX_SECONDS;
-    if (samples / rate > limit + 1) { setSpeechHint("asrTooLong"); return; }
-    var wav = buildWav(chunks, rate);
+    // Trim to the product limit rather than discarding: running five seconds
+    // long should cost those five seconds, not the whole description.
+    var pcm = downsample(chunks, rate, ASR_OUT_RATE);
+    var maxSamples = Math.floor(limit * ASR_OUT_RATE);
+    if (pcm.length > maxSamples) pcm = pcm.subarray(0, maxSamples);
+    var wav = buildWav(pcm, ASR_OUT_RATE);
     if (wav.byteLength > ASR_MAX_BYTES) { setSpeechHint("asrTooLong"); return; }
     setSpeechHint("asrBusy");
     DC.post("/api/asr/transcribe", { audio: toBase64(wav), mime: "audio/wav" })
@@ -159,9 +193,15 @@
       setSpeechHint("asrUnsupported");
       return;
     }
+    if (asrPending) return;      // a second click while the mic is opening
+    // Permission + device handshake takes a moment; saying so stops the
+    // student from starting the description into a closed microphone.
+    asrPending = true;
+    setSpeechHint("asrOpening");
     nav.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
     }).then(function (stream) {
+      asrPending = false;
       var ctx = new Ctx();
       if (ctx.state === "suspended" && ctx.resume) ctx.resume();
       var source = ctx.createMediaStreamSource(stream);
@@ -170,10 +210,21 @@
       var silent = ctx.createGain();
       silent.gain.value = 0;
       asrChunks = [];
+      asrSamples = 0;
       asrSampleRate = ctx.sampleRate || 16000;
+      var limit = (DC.cfg && DC.cfg.asr_max_seconds) || ASR_MAX_SECONDS;
+      var limitSamples = Math.ceil(limit * asrSampleRate);
       processor.onaudioprocess = function (e) {
         if (!asrRecording) return;
-        asrChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        var data = new Float32Array(e.inputBuffer.getChannelData(0));
+        // The 60 s timer is throttled in a background tab, so the buffer gets
+        // its own ceiling — the clip is trimmed on send anyway.
+        if (asrSamples + data.length > limitSamples) {
+          window.setTimeout(stopAsrRecording, 0);
+          return;
+        }
+        asrSamples += data.length;
+        asrChunks.push(data);
       };
       source.connect(processor);
       processor.connect(silent);
@@ -182,23 +233,79 @@
       asrRecording = true;
       setSpeechHint("asrRecording");
       renderSpeechMode();
-      var limit = (DC.cfg && DC.cfg.asr_max_seconds) || ASR_MAX_SECONDS;
       asrTimer = window.setTimeout(stopAsrRecording, limit * 1000);
-    }).catch(function () { setSpeechHint("asrDenied"); });
+    }).catch(function () {
+      asrPending = false;
+      setSpeechHint("asrDenied");
+    });
   }
 
+  // Browser dictation (Web Speech API). Only used when the server has no
+  // DeepSeek key. Two things used to truncate every take: `continuous` was
+  // left at its default false, so the recognizer ended at the first pause,
+  // and onresult read only `results[0][0]`, throwing away every phrase after
+  // the first one in the same event.
   function fallbackSpeech() {
+    if (speechRunning && speechRec) {
+      try { speechRec.stop(); } catch (ignore) {}
+      return;
+    }
     if (!Speech) { setSpeechHint("speechUnsupported"); return; }
     var rec = new Speech();
-    rec.lang = DC.lang === "zh" ? "zh-CN" : "en-US";
-    setSpeechHint("speechListening");
+    // Dictation follows the device language, not the page language: speaking
+    // English into a zh-CN recognizer produces gibberish.
+    var device = (window.navigator && window.navigator.language) || "";
+    rec.lang = /^zh/i.test(device) ? "zh-CN"
+      : /^en/i.test(device) ? "en-US"
+      : (DC.lang === "zh" ? "zh-CN" : "en-US");
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    var heard = false, failed = "";
     rec.onresult = function (event) {
-      var text = event.results[0][0].transcript || "";
+      var text = "";
+      for (var i = event.resultIndex; i < event.results.length; i++) {
+        var result = event.results[i];
+        if (!result.isFinal) continue;
+        text += (text ? " " : "") + (result[0].transcript || "");
+      }
+      text = text.trim();
+      if (!text) return;
+      heard = true;
       appendTranscript(text);
       setSpeechHint("");
     };
-    rec.onerror = function () { setSpeechHint("speechFailed"); };
-    try { rec.start(); } catch (e) { setSpeechHint("speechFailed"); }
+    rec.onerror = function (event) {
+      var code = (event && event.error) || "";
+      failed = code || "failed";
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        setSpeechHint("asrDenied");
+      } else if (code === "network") {
+        // Chrome sends the audio to a cloud recognizer; where that host is
+        // unreachable the take dies immediately, which is the usual cause of
+        // an instant failure in mainland China.
+        setSpeechHint("speechNetwork");
+      } else if (code === "no-speech" || code === "aborted") {
+        setSpeechHint("asrNoAudio");
+      } else {
+        setSpeechHint("speechFailed");
+      }
+    };
+    rec.onend = function () {
+      speechRunning = false; speechRec = null;
+      renderSpeechMode();
+      if (!failed && !heard) setSpeechHint("asrNoAudio");
+      else if (!failed) setSpeechHint("");
+    };
+    speechRec = rec;
+    speechRunning = true;
+    setSpeechHint("speechListening");
+    renderSpeechMode();
+    try { rec.start(); } catch (e) {
+      speechRunning = false; speechRec = null;
+      renderSpeechMode();
+      setSpeechHint("speechFailed");
+    }
   }
 
   /* ====================================================================== */
